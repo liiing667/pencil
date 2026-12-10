@@ -181,6 +181,7 @@ void BezierCurve::loadDomElement(const QDomElement& element)
 void BezierCurve::setOrigin(const QPointF& point)
 {
     origin = point;
+    touchGeometry();
 }
 
 void BezierCurve::setOrigin(const QPointF& point, const qreal& pressureValue, const bool& trueOrFalse)
@@ -188,6 +189,8 @@ void BezierCurve::setOrigin(const QPointF& point, const qreal& pressureValue, co
     origin = point;
     pressure[0] = pressureValue;
     selected[0] = trueOrFalse;
+    touchGeometry();
+    touchSelection();
 }
 
 void BezierCurve::setC1(int i, const QPointF& point)
@@ -195,6 +198,7 @@ void BezierCurve::setC1(int i, const QPointF& point)
     if ( i >= 0 || i < c1.size() )
     {
         c1[i] = point;
+        touchGeometry();
     }
     else
     {
@@ -207,6 +211,7 @@ void BezierCurve::setC2(int i, const QPointF& point)
     if ( i >= 0 || i < c2.size() )
     {
         c2[i] = point;
+        touchGeometry();
     }
     else
     {
@@ -219,10 +224,12 @@ void BezierCurve::setVertex(int i, const QPointF& point)
     if (i == -1)
     {
         origin = point;
+        touchGeometry();
     }
     else if (i >= 0 && i < vertex.size())
     {
         vertex[i] = point;
+        touchGeometry();
     }
     else
     {
@@ -235,6 +242,7 @@ void BezierCurve::setLastVertex(const QPointF& point)
     if (vertex.size() > 0)
     {
         vertex[vertex.size()-1] = point;
+        touchGeometry();
     }
     else
     {
@@ -246,26 +254,31 @@ void BezierCurve::setLastVertex(const QPointF& point)
 void BezierCurve::setWidth(qreal desiredWidth)
 {
     width = desiredWidth;
+    touchGeometry();
 }
 
 void BezierCurve::setFeather(qreal desiredFeather)
 {
     feather = desiredFeather;
+    touchGeometry();
 }
 
 void BezierCurve::setVariableWidth(bool YesOrNo)
 {
     variableWidth = YesOrNo;
+    touchGeometry();
 }
 
 void BezierCurve::setInvisibility(bool YesOrNo)
 {
     invisible = YesOrNo;
+    touchGeometry();
 }
 
 void BezierCurve::setSelected(int i, bool YesOrNo)
 {
     selected[i+1] = YesOrNo;
+    touchSelection();
 }
 
 /**
@@ -277,6 +290,7 @@ void BezierCurve::setSelected(int i, bool YesOrNo)
 void BezierCurve::setFilled(bool YesOrNo)
 {
     mFilled = YesOrNo;
+    touchGeometry();
 }
 
 BezierCurve BezierCurve::transformed(QTransform transformation) const
@@ -325,6 +339,7 @@ void BezierCurve::transform(QTransform transformation)
         }
     }
     //smoothCurve();
+    touchGeometry();
 }
 
 void BezierCurve::appendCubic(const QPointF& c1Point, const QPointF& c2Point, const QPointF& vertexPoint, qreal pressureValue)
@@ -334,6 +349,7 @@ void BezierCurve::appendCubic(const QPointF& c1Point, const QPointF& c2Point, co
     vertex.append(vertexPoint);
     pressure.append(pressureValue);
     selected.append(false);
+    touchGeometry();
 }
 
 void BezierCurve::addPoint(int position, const QPointF point)
@@ -354,6 +370,7 @@ void BezierCurve::addPoint(int position, const QPointF point)
         pressure.insert(position, getPressure(position));
         selected.insert(position, isSelected(position) && isSelected(position-1));
 
+        touchGeometry();
         //smoothCurve();
     }
     else
@@ -389,6 +406,7 @@ void BezierCurve::addPoint(int position, const qreal fraction) // fraction is wh
         pressure.insert(position, getPressure(position));
         selected.insert(position, isSelected(position) && isSelected(position-1));
 
+        touchGeometry();
         //smoothCurve();
     }
     else
@@ -426,10 +444,11 @@ void BezierCurve::removeVertex(int i)
                 c1.removeAt(i);
             }
         }
+        touchGeometry();
     }
 }
 
-void BezierCurve::drawPath(QPainter& painter, const Object& object, QTransform transformation, bool simplified, bool showThinLines )
+void BezierCurve::drawPath(QPainter& painter, const Object& object, QTransform transformation, bool simplified, bool showThinLines ) const
 {
     QColor color = object.getColor(colorNumber).color;
 
@@ -514,7 +533,7 @@ void BezierCurve::drawPath(QPainter& painter, const Object& object, QTransform t
 }
 
 // Without curve fitting
-QPainterPath BezierCurve::getStraightPath()
+QPainterPath BezierCurve::getStraightPath() const
 {
     QPainterPath path;
     path.moveTo(origin);
@@ -526,29 +545,35 @@ QPainterPath BezierCurve::getStraightPath()
 }
 
 // With bezier curve fitting
-QPainterPath BezierCurve::getSimplePath()
+QPainterPath BezierCurve::getSimplePath() const
 {
+    if (mSimplePathTick == mGeometryTick)
+    {
+        return mSimplePathCache;
+    }
     QPainterPath path;
     path.moveTo(origin);
     for(int i=0; i<vertex.size(); i++)
     {
         path.cubicTo(c1.at(i), c2.at(i), vertex.at(i));
     }
+    mSimplePathCache = path;
+    mSimplePathTick = mGeometryTick;
     return path;
 }
 
-QPainterPath BezierCurve::getStrokedPath()
+QPainterPath BezierCurve::getStrokedPath() const
 {
     return getStrokedPath( width );
 }
 
-QPainterPath BezierCurve::getStrokedPath(qreal width)
+QPainterPath BezierCurve::getStrokedPath(qreal width) const
 {
     return getStrokedPath(width, true);
 }
 
 // this function is a mess and outputs buggy results randomly...
-QPainterPath BezierCurve::getStrokedPath(qreal width, bool usePressure)
+QPainterPath BezierCurve::getStrokedPath(qreal width, bool usePressure) const
 {
     QPainterPath path;
     QPointF tangentVec, normalVec, normalVec2, normalVec2_1, normalVec2_2;
@@ -619,10 +644,15 @@ QPainterPath BezierCurve::getStrokedPath(qreal width, bool usePressure)
     return path;
 }
 
-QRectF BezierCurve::getBoundingRect()
+QRectF BezierCurve::getBoundingRect() const
 {
-    qreal radius = getWidth() / 2;
-    return getSimplePath().boundingRect().adjusted(-radius, -radius, radius, radius);
+    if (mBoundingRectTick != mGeometryTick)
+    {
+        qreal radius = getWidth() / 2;
+        mBoundingRectCache = getSimplePath().boundingRect().adjusted(-radius, -radius, radius, radius);
+        mBoundingRectTick = mGeometryTick;
+    }
+    return mBoundingRectCache;
 }
 
 void BezierCurve::createCurve(const QList<QPointF>& pointList, const QList<qreal>& pressureList, bool smooth)
@@ -702,6 +732,7 @@ void BezierCurve::smoothCurve()
         this->c1[n-1] = c2old;
         this->c2[n-1] = 0.5*(c2old+vertex.at(n-1));
     }
+    touchGeometry();
 }
 
 void BezierCurve::simplify(double tol, const QList<QPointF>& inputList, int j, int k, QList<bool>& markList)
@@ -811,7 +842,7 @@ QPointF BezierCurve::getPointOnCubic(int i, qreal t)
 }
 
 
-bool BezierCurve::intersects(QPointF point, qreal distance)
+bool BezierCurve::intersects(QPointF point, qreal distance) const
 {
     bool result = false;
     if ( getStrokedPath(distance, false).contains(point) )
@@ -822,7 +853,7 @@ bool BezierCurve::intersects(QPointF point, qreal distance)
     return result;
 }
 
-bool BezierCurve::intersects(QRectF rectangle)
+bool BezierCurve::intersects(QRectF rectangle) const
 {
     bool result = false;
     if ( getSimplePath().controlPointRect().intersects(rectangle))

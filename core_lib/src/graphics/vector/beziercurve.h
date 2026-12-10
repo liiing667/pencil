@@ -16,6 +16,8 @@ GNU General Public License for more details.
 #ifndef BEZIERCURVE_H
 #define BEZIERCURVE_H
 
+#include <atomic>
+
 #include <QPainter>
 
 class Object;
@@ -29,6 +31,17 @@ struct Intersection
     qreal t1 = 0.0;
     qreal t2 = 0.0;
 };
+
+// Returns a globally unique, monotonically increasing tick used to version
+// vector geometry and selection state. Every mutation of a BezierCurve or
+// BezierArea obtains a fresh tick, which allows render caches to detect
+// exactly which elements changed between two paints without comparing the
+// actual geometry.
+inline quint64 nextVectorModTick()
+{
+    static std::atomic<quint64> sCounter{ 1 };
+    return sCounter.fetch_add(1, std::memory_order_relaxed);
+}
 
 class BezierCurve
 {
@@ -44,7 +57,7 @@ public:
     qreal getFeather() const { return feather; }
     bool getVariableWidth() const { return variableWidth; }
     int getColorNumber() const { return colorNumber; }
-    void decreaseColorNumber() { colorNumber--; }
+    void decreaseColorNumber() { colorNumber--; touchGeometry(); }
     int getVertexSize() const { return vertex.size(); }
     QPointF getOrigin() const {	return origin; }
     QPointF getVertex(int i) const { if (i==-1) { return origin; } else { return vertex.at(i);} }
@@ -55,9 +68,15 @@ public:
     bool isSelected() const { bool result=true; for(int i=0; i<selected.size(); i++) result = result && selected[i]; return result; }
     bool isPartlySelected() const { bool result=false; for(int i=0; i<selected.size(); i++) result = result || selected[i]; return result; }
     bool isInvisible() const { return invisible; }
-    bool intersects(QPointF point, qreal distance);
-    bool intersects(QRectF rectangle);
+    bool intersects(QPointF point, qreal distance) const;
+    bool intersects(QRectF rectangle) const;
     bool isFilled() const { return mFilled; }
+
+    // Versioning of the curve content. The geometry tick changes whenever the
+    // points, width, color or visibility of the curve change; the selection
+    // tick changes whenever the selection state of the curve changes.
+    quint64 geometryTick() const { return mGeometryTick; }
+    quint64 selectionTick() const { return mSelectionTick; }
 
     void setOrigin(const QPointF& point);
     void setOrigin(const QPointF& point, const qreal& pressureValue, const bool& trueOrFalse);
@@ -69,8 +88,8 @@ public:
     void setFeather(qreal desiredFeather);
     void setVariableWidth(bool YesOrNo);
     void setInvisibility(bool YesOrNo);
-    void setColorNumber(int colorNumber) { this->colorNumber = colorNumber; }
-    void setSelected(bool YesOrNo) { for(int i=0; i<selected.size(); i++) { selected[i] = YesOrNo; } }
+    void setColorNumber(int colorNumber) { this->colorNumber = colorNumber; touchGeometry(); }
+    void setSelected(bool YesOrNo) { for(int i=0; i<selected.size(); i++) { selected[i] = YesOrNo; } touchSelection(); }
     void setSelected(int i, bool YesOrNo);
     void setFilled(bool yesOrNo);
 
@@ -82,14 +101,14 @@ public:
     void addPoint(int position, const qreal fraction);
     QPointF getPointOnCubic(int i, qreal t);
     void removeVertex(int i);
-    QPainterPath getStraightPath();
-    QPainterPath getSimplePath();
-    QPainterPath getStrokedPath();
-    QPainterPath getStrokedPath(qreal width);
-    QPainterPath getStrokedPath(qreal width, bool pressure);
-    QRectF getBoundingRect();
+    QPainterPath getStraightPath() const;
+    QPainterPath getSimplePath() const;
+    QPainterPath getStrokedPath() const;
+    QPainterPath getStrokedPath(qreal width) const;
+    QPainterPath getStrokedPath(qreal width, bool pressure) const;
+    QRectF getBoundingRect() const;
 
-    void drawPath(QPainter& painter, const Object& object, QTransform transformation, bool simplified, bool showThinLines );
+    void drawPath(QPainter& painter, const Object& object, QTransform transformation, bool simplified, bool showThinLines ) const;
     void createCurve(const QList<QPointF>& pointList, const QList<qreal>& pressureList , bool smooth);
     void smoothCurve();
 
@@ -103,6 +122,9 @@ public:
     static bool findIntersection(BezierCurve curve1, int i1, BezierCurve curve2, int i2, QList<Intersection>& intersections); //finds the intersection between two cubic sections
 
 private:
+    void touchGeometry() { mGeometryTick = nextVectorModTick(); }
+    void touchSelection() { mSelectionTick = nextVectorModTick(); }
+
     QPointF origin;
     QList<QPointF> c1;
     QList<QPointF> c2;
@@ -115,6 +137,16 @@ private:
     bool invisible = false;
     bool mFilled = false;
     QList<bool> selected; // this list has one more element than the other list (the first element is for the origin)
+
+    // Content versioning, see geometryTick()/selectionTick()
+    quint64 mGeometryTick = nextVectorModTick();
+    quint64 mSelectionTick = 0;
+
+    // Lazily built caches, invalidated through mGeometryTick
+    mutable quint64 mSimplePathTick = 0;
+    mutable QPainterPath mSimplePathCache;
+    mutable quint64 mBoundingRectTick = 0;
+    mutable QRectF mBoundingRectCache;
 };
 
 #endif

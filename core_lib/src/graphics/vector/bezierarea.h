@@ -20,6 +20,7 @@ GNU General Public License for more details.
 
 #include <QPainterPath>
 
+#include "beziercurve.h"
 #include "vertexref.h"
 
 class Status;
@@ -38,16 +39,26 @@ public:
 
     VertexRef getVertexRef(int i);
     int getColorNumber() { return mColorNumber; }
-    void decreaseColorNumber() { mColorNumber--; }
+    void decreaseColorNumber() { mColorNumber--; touchMod(); }
     void setSelected(bool YesOrNo);
     bool isSelected() const { return mSelected; }
-    void setColorNumber(int cn) { mColorNumber = cn; }
+    void setColorNumber(int cn) { mColorNumber = cn; touchMod(); }
+
+    // Versioning of the area content (color and selection state). Geometry
+    // changes are tracked through the ticks of the boundary curves instead.
+    quint64 modTick() const { return mModTick; }
 
     QList<VertexRef> mVertex;
     QPainterPath mPath;
     int mColorNumber = 0;
 
+    // Set to true whenever the path must be rebuilt from the curve data
+    bool mPathDirty = true;
+
 private:
+    void touchMod() { mModTick = nextVectorModTick(); }
+
+    quint64 mModTick = 0;
     bool mSelected = false;
     bool mIsFilled = false;
 };

@@ -39,6 +39,8 @@ CanvasPainter::~CanvasPainter()
 
 void CanvasPainter::reset()
 {
+    mVectorCacheValid = false;
+    mVectorCacheImage = nullptr;
     mPostLayersPixmap = QPixmap(mCanvas.size());
     mPreLayersPixmap = QPixmap(mCanvas.size());
     mCurrentLayerPixmap = QPixmap(mCanvas.size());
@@ -345,16 +347,32 @@ void CanvasPainter::paintCurrentVectorFrame(QPainter& painter, const QRect& blit
     QPainter currentVectorPainter;
     initializePainter(currentVectorPainter, mCurrentLayerPixmap, blitRect);
 
-    const bool isDrawing = mTiledBuffer->isValid();
+    const bool isDrawing = mTiledBuffer && mTiledBuffer->isValid();
 
     if (mRenderTransform) {
         vectorImage->setSelectionTransformation(mSelectionTransform);
     }
 
-    // Paint existing vector image to the painter
-    // Remember to adjust opacity based on additional opacity value from the keyframe
-    currentVectorPainter.setOpacity(vectorImage->getOpacity() - (1.0-painter.opacity()));
-    vectorImage->paintImage(currentVectorPainter, *mObject, mOptions.bOutlines, mOptions.bThinLines, mOptions.bAntiAlias);
+    if (isCurrentLayer)
+    {
+        // Render through the incremental cache: only the regions whose
+        // content changed since the previous frame are repainted.
+        renderCurrentVectorCached(vectorImage, painter.opacity());
+
+        currentVectorPainter.setWorldMatrixEnabled(false);
+        currentVectorPainter.drawPixmap(0, 0, mVectorCachePixmap);
+        currentVectorPainter.setWorldMatrixEnabled(true);
+
+        // Keep the opacity the tiles below were originally drawn with
+        currentVectorPainter.setOpacity(vectorImage->getOpacity() - (1.0-painter.opacity()));
+    }
+    else
+    {
+        // Paint existing vector image to the painter
+        // Remember to adjust opacity based on additional opacity value from the keyframe
+        currentVectorPainter.setOpacity(vectorImage->getOpacity() - (1.0-painter.opacity()));
+        vectorImage->paintImage(currentVectorPainter, *mObject, mOptions.bOutlines, mOptions.bThinLines, mOptions.bAntiAlias);
+    }
 
     if (isCurrentLayer && isDrawing) {
         currentVectorPainter.setCompositionMode(mOptions.cmBufferBlendMode);
@@ -370,6 +388,171 @@ void CanvasPainter::paintCurrentVectorFrame(QPainter& painter, const QRect& blit
     painter.setTransform(QTransform());
 
     painter.drawPixmap(mPointZero, mCurrentLayerPixmap);
+}
+
+quint64 CanvasPainter::paletteSignature() const
+{
+    quint64 signature = 0xcbf29ce484222325ULL;
+    const int colorCount = mObject->getColorCount();
+    for (int i = 0; i < colorCount; i++)
+    {
+        const quint64 colorValue = static_cast<quint64>(mObject->getColor(i).color.rgba());
+        signature = (signature ^ (colorValue + (static_cast<quint64>(i) << 32))) * 1099511628211ULL;
+    }
+    signature = (signature ^ static_cast<quint64>(colorCount)) * 1099511628211ULL;
+    return signature;
+}
+
+void CanvasPainter::renderCurrentVectorCached(VectorImage* vectorImage, qreal painterOpacity)
+{
+    const qreal opacity = vectorImage->getOpacity() - (1.0 - painterOpacity);
+    const QTransform selTransform = vectorImage->selectionTransformation();
+    const quint64 paletteSig = paletteSignature();
+
+    // Bring the filled area outlines up to date with the curve data first,
+    // so that the change detection below sees the final geometry.
+    vectorImage->syncAreaPaths();
+
+    const int curveCount = vectorImage->curveCount();
+    const int areaCount = vectorImage->areaCount();
+
+    const bool sizeChanged = mVectorCachePixmap.size() != mCurrentLayerPixmap.size()
+        || mVectorCachePixmap.devicePixelRatioF() != mCurrentLayerPixmap.devicePixelRatioF();
+
+    const bool fullRender = !mVectorCacheValid
+        || mVectorCacheImage != vectorImage
+        || mVectorCacheLayer != mCurrentLayerIndex
+        || mVectorCacheFrame != mFrameNumber
+        || mVectorCacheView != mViewTransform
+        || mVectorCacheOpacity != opacity
+        || mVectorCachePaletteSig != paletteSig
+        || mVectorCacheAntiAlias != mOptions.bAntiAlias
+        || mVectorCacheThinLines != mOptions.bThinLines
+        || mVectorCacheOutlines != mOptions.bOutlines
+        || sizeChanged
+        || mVectorCurveGeomTicks.size() != curveCount
+        || mVectorAreaTicks.size() != areaCount;
+
+    if (mCurrentLayerPixmap.isNull())
+    {
+        mVectorCacheValid = false;
+        return;
+    }
+
+    if (sizeChanged)
+    {
+        mVectorCachePixmap = QPixmap(mCurrentLayerPixmap.size());
+        mVectorCachePixmap.setDevicePixelRatio(mCurrentLayerPixmap.devicePixelRatioF());
+    }
+
+    if (fullRender)
+    {
+        mVectorCachePixmap.fill(Qt::transparent);
+
+        QPainter cachePainter(&mVectorCachePixmap);
+        cachePainter.setWorldTransform(mViewTransform);
+        cachePainter.setOpacity(opacity);
+        vectorImage->paintImage(cachePainter, *mObject, mOptions.bOutlines, mOptions.bThinLines, mOptions.bAntiAlias);
+        cachePainter.end();
+    }
+    else
+    {
+        // Compute the scene-space region whose rendered content changed
+        const bool transformChanged = (selTransform != mVectorCacheSelTransform);
+
+        QRectF dirtyScene;
+        for (int i = 0; i < curveCount; i++)
+        {
+            const BezierCurve& curve = vectorImage->curveAt(i);
+            const bool partlySelected = curve.isPartlySelected();
+            const bool wasPartlySelected = mVectorCurvePartlySelected.at(i) != 0;
+            const bool geometryChanged = curve.geometryTick() != mVectorCurveGeomTicks.at(i);
+            const bool selectionChanged = curve.selectionTick() != mVectorCurveSelTicks.at(i);
+
+            if (geometryChanged || selectionChanged || (transformChanged && (partlySelected || wasPartlySelected)))
+            {
+                QRectF oldRect = mVectorCurveRects.at(i);
+                if (wasPartlySelected) { oldRect = mVectorCacheSelTransform.mapRect(oldRect); }
+                QRectF newRect = curve.getBoundingRect();
+                if (partlySelected) { newRect = selTransform.mapRect(newRect); }
+                dirtyScene = dirtyScene.united(oldRect);
+                dirtyScene = dirtyScene.united(newRect);
+            }
+        }
+        for (int j = 0; j < areaCount; j++)
+        {
+            const BezierArea& area = vectorImage->areaAt(j);
+            if (area.modTick() != mVectorAreaTicks.at(j))
+            {
+                dirtyScene = dirtyScene.united(mVectorAreaRects.at(j));
+                dirtyScene = dirtyScene.united(area.mPath.boundingRect());
+            }
+        }
+
+        if (!dirtyScene.isNull())
+        {
+            // Expand the device-space dirty rect slightly to cover
+            // antialiasing and selection highlight bleed.
+            const QRectF logicalBounds(QPointF(0, 0), mVectorCachePixmap.deviceIndependentSize());
+            const QRect deviceDirty = mViewTransform.mapRect(dirtyScene).toAlignedRect()
+                .adjusted(-2, -2, 2, 2)
+                .intersected(logicalBounds.toAlignedRect());
+
+            if (!deviceDirty.isEmpty())
+            {
+                // The cull rect must be slightly larger than the cleared
+                // region: elements just outside it may still bleed
+                // antialiasing or selection highlight pixels into it.
+                const QRectF sceneCullRect = mViewInverse.mapRect(QRectF(deviceDirty.adjusted(-2, -2, 2, 2)));
+
+                QPainter cachePainter(&mVectorCachePixmap);
+                cachePainter.setClipRect(deviceDirty);
+                cachePainter.setCompositionMode(QPainter::CompositionMode_Clear);
+                cachePainter.fillRect(deviceDirty, Qt::transparent);
+                cachePainter.setCompositionMode(QPainter::CompositionMode_SourceOver);
+                cachePainter.setWorldTransform(mViewTransform);
+                cachePainter.setOpacity(opacity);
+                vectorImage->paintImage(cachePainter, *mObject, mOptions.bOutlines, mOptions.bThinLines, mOptions.bAntiAlias, sceneCullRect);
+                cachePainter.end();
+            }
+        }
+    }
+
+    // Snapshot the rendered state for the next change detection pass
+    mVectorCacheImage = vectorImage;
+    mVectorCacheLayer = mCurrentLayerIndex;
+    mVectorCacheFrame = mFrameNumber;
+    mVectorCacheView = mViewTransform;
+    mVectorCacheSelTransform = selTransform;
+    mVectorCacheOpacity = opacity;
+    mVectorCachePaletteSig = paletteSig;
+    mVectorCacheAntiAlias = mOptions.bAntiAlias;
+    mVectorCacheThinLines = mOptions.bThinLines;
+    mVectorCacheOutlines = mOptions.bOutlines;
+
+    mVectorCurveGeomTicks.resize(curveCount);
+    mVectorCurveSelTicks.resize(curveCount);
+    mVectorCurvePartlySelected.resize(curveCount);
+    mVectorCurveRects.resize(curveCount);
+    for (int i = 0; i < curveCount; i++)
+    {
+        const BezierCurve& curve = vectorImage->curveAt(i);
+        mVectorCurveGeomTicks[i] = curve.geometryTick();
+        mVectorCurveSelTicks[i] = curve.selectionTick();
+        mVectorCurvePartlySelected[i] = curve.isPartlySelected() ? 1 : 0;
+        mVectorCurveRects[i] = curve.getBoundingRect();
+    }
+
+    mVectorAreaTicks.resize(areaCount);
+    mVectorAreaRects.resize(areaCount);
+    for (int j = 0; j < areaCount; j++)
+    {
+        const BezierArea& area = vectorImage->areaAt(j);
+        mVectorAreaTicks[j] = area.modTick();
+        mVectorAreaRects[j] = area.mPath.boundingRect();
+    }
+
+    mVectorCacheValid = true;
 }
 
 void CanvasPainter::paintTransformedSelection(QPainter& painter, BitmapImage* bitmapImage, const QRect& selection) const

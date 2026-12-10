@@ -22,6 +22,7 @@ GNU General Public License for more details.
 #include <QObject>
 #include <QTransform>
 #include <QPainter>
+#include <QVector>
 #include "log.h"
 #include "pencildef.h"
 
@@ -34,6 +35,7 @@ GNU General Public License for more details.
 class TiledBuffer;
 class Object;
 class BitmapImage;
+class VectorImage;
 class ViewManager;
 
 struct CanvasPainterOptions
@@ -98,6 +100,12 @@ private:
     void paintCurrentBitmapFrame(QPainter& painter, const QRect& blitRect, Layer* layer, bool isCurrentLayer);
     void paintCurrentVectorFrame(QPainter& painter, const QRect& blitRect, Layer* layer, bool isCurrentLayer);
 
+    // Renders the current vector layer into a persistent cache pixmap,
+    // repainting only the regions whose content actually changed since the
+    // previously rendered frame.
+    void renderCurrentVectorCached(VectorImage* vectorImage, qreal painterOpacity);
+    quint64 paletteSignature() const;
+
     CanvasPainterOptions mOptions;
 
     const Object* mObject = nullptr;
@@ -123,6 +131,26 @@ private:
     QPixmap mOnionSkinPixmap;
     bool mPreLayersPixmapCacheValid = false;
     bool mPostLayersPixmapCacheValid = false;
+
+    // Incremental render cache for the current vector layer
+    QPixmap mVectorCachePixmap;
+    const VectorImage* mVectorCacheImage = nullptr;
+    int mVectorCacheLayer = -1;
+    int mVectorCacheFrame = -1;
+    QTransform mVectorCacheView;
+    QTransform mVectorCacheSelTransform;
+    qreal mVectorCacheOpacity = 0.0;
+    quint64 mVectorCachePaletteSig = 0;
+    bool mVectorCacheAntiAlias = false;
+    bool mVectorCacheThinLines = false;
+    bool mVectorCacheOutlines = false;
+    bool mVectorCacheValid = false;
+    QVector<quint64> mVectorCurveGeomTicks;
+    QVector<quint64> mVectorCurveSelTicks;
+    QVector<quint8> mVectorCurvePartlySelected;
+    QVector<QRectF> mVectorCurveRects;
+    QVector<quint64> mVectorAreaTicks;
+    QVector<QRectF> mVectorAreaRects;
 
     // There's a considerable amount of overhead in simply allocating a QPointF on the fly.
     // Since we just need to draw it at 0,0, we might as well make a const value for that purpose

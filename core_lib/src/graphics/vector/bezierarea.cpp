@@ -49,6 +49,7 @@ VertexRef BezierArea::getVertexRef(int i)
 void BezierArea::setSelected(bool YesOrNo)
 {
     mSelected = YesOrNo;
+    touchMod();
 }
 
 Status BezierArea::createDomElement( QXmlStreamWriter& xmlStream )

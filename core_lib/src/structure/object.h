@@ -85,7 +85,7 @@ public:
     void removeColor(int index);
     bool isColorInUse(int index) const;
     void renameColor(int i, const QString& text);
-    int getColorCount() { return mPalette.size(); }
+    int getColorCount() const { return mPalette.size(); }
     bool importPalette(const QString& filePath);
     void importPaletteGPL(QFile& file);
     void importPalettePencil(QFile& file);

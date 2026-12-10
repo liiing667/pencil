@@ -18,6 +18,7 @@ GNU General Public License for more details.
 #define VECTORIMAGE_H
 
 #include <QTransform>
+#include <QVector>
 
 #include "bezierarea.h"
 #include "beziercurve.h"
@@ -90,7 +91,7 @@ public:
     bool isCurveVisible(int curve);
     void moveColor(int start, int end);
 
-    void paintImage(QPainter& painter, const Object& object, bool simplified, bool showThinCurves, bool antialiasing);
+    void paintImage(QPainter& painter, const Object& object, bool simplified, bool showThinCurves, bool antialiasing, const QRectF& sceneCullRect = QRectF());
 
     void clear();
     void clean();
@@ -108,6 +109,18 @@ public:
     void fillSelectedPath(int color);
     //    void fill(QPointF point, int color, float tolerance);
     void addArea(BezierArea bezierArea);
+
+    // Read-only accessors used by render caches to detect content changes
+    int curveCount() const { return mCurves.size(); }
+    const BezierCurve& curveAt(int i) const { return mCurves.at(i); }
+    int areaCount() const { return mArea.size(); }
+    const BezierArea& areaAt(int i) const { return mArea.at(i); }
+    QTransform selectionTransformation() const { return mSelectionTransformation; }
+
+    // Rebuilds the outline of exactly those filled areas whose boundary
+    // curves changed since the previous call; everything else is left as is.
+    void syncAreaPaths();
+
     int  getFirstAreaNumber(QPointF point);
     int  getLastAreaNumber(QPointF point);
     int  getLastAreaNumber(QPointF point, int maxAreaNumber);
@@ -166,6 +179,14 @@ private:
     QTransform mSelectionTransformation;
     QSize mSize;
     qreal mOpacity = 1.0;
+
+    // Bookkeeping used by syncAreaPaths() to rebuild only the areas whose
+    // boundary curves changed since the previous sync.
+    QVector<quint64> mAreaSyncGeometryTicks;
+    QVector<char> mAreaSyncChangedCurves;
+    QVector<char> mAreaSyncPartlySelected;
+    quint64 mTransformGeneration = 0;
+    quint64 mAreaSyncTransformGeneration = 0;
 };
 
 #endif

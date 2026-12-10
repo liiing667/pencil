@@ -594,6 +594,7 @@ void VectorImage::checkCurveIntersections(BezierCurve& newCurve, qreal tolerance
 
 void VectorImage::select(QRectF rectangle)
 {
+    syncAreaPaths();
     for (int i = 0; i < mCurves.size(); i++)
     {
         bool bSelected = mCurves[i].intersects(rectangle);
@@ -621,6 +622,7 @@ void VectorImage::setSelected(int curveNumber, bool YesOrNo)
 
     if (YesOrNo)
         mSelectionRect |= mCurves[curveNumber].getBoundingRect();
+    mTransformGeneration = nextVectorModTick();
     modification();
 }
 
@@ -637,6 +639,7 @@ void VectorImage::setSelected(int curveNumber, int vertexNumber, bool YesOrNo)
     QPointF vertex = getVertex(curveNumber, vertexNumber);
     if (YesOrNo) mSelectionRect |= QRectF(vertex.x(), vertex.y(), 0.0, 0.0);
 
+    mTransformGeneration = nextVectorModTick();
     modification();
 }
 
@@ -817,6 +820,7 @@ void VectorImage::selectAll()
         setSelected(i, true);
     }
     mSelectionTransformation.reset();
+    mTransformGeneration = nextVectorModTick();
 }
 
 /**
@@ -849,6 +853,7 @@ void VectorImage::deselectAll()
     }
     mSelectionRect = QRectF(0, 0, 0, 0);
     mSelectionTransformation.reset();
+    mTransformGeneration = nextVectorModTick();
     modification();
 }
 
@@ -897,6 +902,7 @@ void VectorImage::calculateSelectionRect()
 void VectorImage::setSelectionTransformation(QTransform transform)
 {
     mSelectionTransformation = transform;
+    mTransformGeneration = nextVectorModTick();
     modification();
 }
 
@@ -1192,23 +1198,27 @@ void VectorImage::paintImage(QPainter& painter,
     const Object& object,
     bool simplified,
     bool showThinCurves,
-    bool antialiasing)
+    bool antialiasing,
+    const QRectF& sceneCullRect)
 {
     painter.save();
     painter.setRenderHint(QPainter::Antialiasing, antialiasing);
 
-    painter.setClipping(false);
-    QTransform painterMatrix = painter.transform();
-
-    QRect mappedViewRect = QRect(0, 0, painter.device()->width(), painter.device()->height());
-    painterMatrix.inverted().mapRect(mappedViewRect);
+    const bool cull = !sceneCullRect.isNull();
 
     // --- draw filled areas ----
     if (!simplified)
     {
+        // Rebuild the outline of the filled areas whose boundary curves
+        // changed since last time; all other areas are left untouched.
+        syncAreaPaths();
+
         for (int i = 0; i < mArea.size(); i++)
         {
-            updateArea(mArea[i]); // to do: if selected
+            if (cull && !mArea[i].mPath.boundingRect().intersects(sceneCullRect))
+            {
+                continue;
+            }
 
             // --- fill areas ---- //
             QColor color = object.getColor(mArea[i].mColorNumber).color;
@@ -1230,17 +1240,105 @@ void VectorImage::paintImage(QPainter& painter,
             painter.restore();
             painter.setWorldMatrixEnabled(true);
             painter.setRenderHint(QPainter::Antialiasing, antialiasing);
-            painter.setClipping(false);
         }
     }
 
     // ---- draw curves ----
-    for (BezierCurve curve : mCurves)
+    for (int i = 0; i < mCurves.size(); i++)
     {
+        const BezierCurve& curve = mCurves.at(i);
+        if (cull)
+        {
+            QRectF bounds = curve.getBoundingRect();
+            if (curve.isPartlySelected())
+            {
+                bounds = mSelectionTransformation.mapRect(bounds);
+            }
+            if (!bounds.intersects(sceneCullRect))
+            {
+                continue;
+            }
+        }
         curve.drawPath(painter, object, mSelectionTransformation, simplified, showThinCurves);
-        painter.setClipping(false);
     }
     painter.restore();
+}
+
+/**
+ * @brief VectorImage::syncAreaPaths
+ * Rebuilds the QPainterPath of exactly those filled areas whose boundary
+ * curves have been modified (or transformed through the selection
+ * transformation) since the previous call. Areas that do not share a
+ * boundary with a modified curve keep their existing path untouched.
+ */
+void VectorImage::syncAreaPaths()
+{
+    const int curveCount = mCurves.size();
+    if (mAreaSyncGeometryTicks.size() != curveCount)
+    {
+        // Curves were added or removed; force a full resync below since
+        // curve indices (and therefore area boundary references) shifted.
+        mAreaSyncGeometryTicks.fill(0, curveCount);
+        mAreaSyncPartlySelected.fill(0, curveCount);
+    }
+    mAreaSyncChangedCurves.resize(curveCount);
+    mAreaSyncPartlySelected.resize(curveCount);
+
+    bool anyCurveChanged = false;
+    for (int i = 0; i < curveCount; i++)
+    {
+        const quint64 tick = mCurves.at(i).geometryTick();
+        const bool changed = (tick != mAreaSyncGeometryTicks[i]);
+        mAreaSyncChangedCurves[i] = changed ? 1 : 0;
+        if (changed)
+        {
+            mAreaSyncGeometryTicks[i] = tick;
+            anyCurveChanged = true;
+        }
+    }
+
+    const bool transformChanged = (mTransformGeneration != mAreaSyncTransformGeneration);
+
+    if (anyCurveChanged || transformChanged)
+    {
+        for (int j = 0; j < mArea.size(); j++)
+        {
+            BezierArea& area = mArea[j];
+            if (area.mPathDirty) { continue; }
+            for (int k = 0; k < area.mVertex.size(); k++)
+            {
+                const int curveNumber = area.mVertex[k].curveNumber;
+                if (curveNumber < 0 || curveNumber >= curveCount)
+                {
+                    area.mPathDirty = true;
+                    break;
+                }
+                if (mAreaSyncChangedCurves[curveNumber]
+                    || (transformChanged && (mCurves.at(curveNumber).isPartlySelected() || mAreaSyncPartlySelected.at(curveNumber))))
+                {
+                    area.mPathDirty = true;
+                    break;
+                }
+            }
+        }
+        mAreaSyncTransformGeneration = mTransformGeneration;
+    }
+
+    if (transformChanged)
+    {
+        for (int i = 0; i < curveCount; i++)
+        {
+            mAreaSyncPartlySelected[i] = mCurves.at(i).isPartlySelected() ? 1 : 0;
+        }
+    }
+
+    for (int j = 0; j < mArea.size(); j++)
+    {
+        if (mArea[j].mPathDirty)
+        {
+            updateArea(mArea[j]);
+        }
+    }
 }
 
 /**
@@ -1291,6 +1389,7 @@ void VectorImage::applySelectionTransformation(QTransform transf)
     }
     calculateSelectionRect();
     mSelectionTransformation.reset();
+    mTransformGeneration = nextVectorModTick();
     modification();
 }
 
@@ -1398,6 +1497,10 @@ void VectorImage::applyVariableWidthToSelection(bool YesOrNo)
 QList<int> VectorImage::getCurvesCloseTo(QPointF P1, qreal maxDistance)
 {
     QList<int> result;
+    // Cheap reject: the hit-test stroke (see BezierCurve::getStrokedPath with
+    // usePressure = false) cannot reach further than the hit distance beyond
+    // the curve bounding rect.
+    const qreal margin = maxDistance + 1.0;
     for (int j = 0; j < mCurves.size(); j++)
     {
         BezierCurve myCurve;
@@ -1408,6 +1511,10 @@ QList<int> VectorImage::getCurvesCloseTo(QPointF P1, qreal maxDistance)
         else
         {
             myCurve = mCurves[j];
+        }
+        if (!myCurve.getBoundingRect().adjusted(-margin, -margin, margin, margin).contains(P1))
+        {
+            continue;
         }
         if (myCurve.intersects(P1, maxDistance))
         {
@@ -1771,6 +1878,7 @@ int VectorImage::getNumOfCurvesSelected()
  */
 BezierArea VectorImage::getSelectedArea(QPointF currentPoint)
 {
+    syncAreaPaths();
     for (int i = 0; i < mArea.size(); i++)
     {
         if (mArea[i].mPath.controlPointRect().contains(currentPoint))
@@ -2234,6 +2342,7 @@ void VectorImage::addArea(BezierArea bezierArea)
  */
 int VectorImage::getFirstAreaNumber(QPointF point)
 {
+    syncAreaPaths();
     int result = -1;
     for (int i = 0; i < mArea.size() && result == -1; i++)
     {
@@ -2283,6 +2392,7 @@ BezierCurve VectorImage::getLastCurve()
 */
 int VectorImage::getLastAreaNumber(QPointF point, int maxAreaNumber)
 {
+    syncAreaPaths();
     int result = -1;
     for (int i = maxAreaNumber; i > -1 && result == -1; i--)
     {
@@ -2373,6 +2483,7 @@ void VectorImage::updateArea(BezierArea& bezierArea)
     newPath.closeSubpath();
     bezierArea.mPath = newPath;
     bezierArea.mPath.setFillRule(Qt::WindingFill);
+    bezierArea.mPathDirty = false;
 }
 
 /**
